@@ -538,7 +538,8 @@
       "outputs": ["dist/**", "build/**"]
     },
     "type-check": {
-      "cache": false,
+      "cache": true,
+      "outputs": [],
       "dependsOn": ["@calcom/trpc#build"]
     },
     "type-check:ci": {

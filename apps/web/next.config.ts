@@ -238,7 +238,9 @@ const nextConfig = (phase: string): NextConfig => {
     experimental: {
       optimizePackageImports: ["@calcom/ui"],
     },
-    productionBrowserSourceMaps: true,
+    // self-host patch: keep sourcemaps off the client bundle — saves ~30-50% of
+    // production client artifact size (debug with server sourcemaps / source-map-explorer if needed)
+    productionBrowserSourceMaps: false,
     transpilePackages: [
       "@calcom/app-store",
       "@calcom/dayjs",

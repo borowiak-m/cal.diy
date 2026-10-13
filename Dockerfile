@@ -47,6 +47,9 @@ RUN yarn install
 RUN yarn workspace @calcom/trpc run build
 RUN yarn --cwd packages/embeds/embed-core workspace @calcom/embed-core run build
 RUN yarn --cwd apps/web workspace @calcom/web run copy-app-store-static
+# SELF-HOST DEPLOY NOTE: apps/web/next.config.ts sets typescript.ignoreBuildErrors,
+# so `yarn build` does NOT type-check. Run `yarn typecheck:gate` (turbo run
+# type-check) and fix any failures BEFORE building/deploying.
 RUN yarn --cwd apps/web workspace @calcom/web run build
 RUN rm -rf node_modules/.cache .yarn/cache apps/web/.next/cache
 
