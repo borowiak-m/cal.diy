@@ -76,6 +76,13 @@ export async function refundRevolutOrder(
   });
 }
 
+export async function getRevolutOrder(
+  credentials: RevolutCredentials,
+  orderId: string
+): Promise<RevolutOrder> {
+  return request<RevolutOrder>(credentials, `/api/orders/${orderId}`);
+}
+
 export async function cancelRevolutOrder(
   credentials: RevolutCredentials,
   orderId: string
