@@ -88,6 +88,16 @@ const BtcpayPaymentComponent = dynamic(
   }
 );
 
+const RevolutPaymentComponent = dynamic(
+  () =>
+    import("@calcom/web/components/apps/revolutpayment/RevolutPaymentComponent").then(
+      (m) => m.RevolutPaymentComponent
+    ),
+  {
+    ssr: false,
+  }
+);
+
 const PaymentPage: FC<PaymentPageProps> = (props) => {
   const { t, i18n } = useLocale();
   const [is24h, setIs24h] = useState(isBrowserLocale24h());
@@ -198,6 +208,9 @@ const PaymentPage: FC<PaymentPageProps> = (props) => {
                   )}
                   {props.payment.appId === "btcpayserver" && !props.payment.success && (
                     <BtcpayPaymentComponent payment={props.payment} paymentPageProps={props} />
+                  )}
+                  {props.payment.appId === "revolutpayment" && !props.payment.success && (
+                    <RevolutPaymentComponent payment={props.payment} />
                   )}
                   {props.payment.refunded && (
                     <div className="mt-4 text-center text-default dark:text-gray-300">{t("refunded")}</div>
