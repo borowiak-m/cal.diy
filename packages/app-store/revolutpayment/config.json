@@ -1,0 +1,16 @@
+{
+  "name": "Revolut Payment",
+  "slug": "revolutpayment",
+  "type": "revolutpayment_payment",
+  "logo": "icon.svg",
+  "url": "https://www.revolut.com/business",
+  "variant": "payment",
+  "categories": ["payment"],
+  "publisher": "borowiak-m",
+  "email": "borowiak-m@users.noreply.github.com",
+  "description": "Accept payments through Revolut Business hosted checkout. A booking is confirmed only after the payment succeeds.",
+  "extendsFeature": "EventType",
+  "isTemplate": false,
+  "__createdUsingCli": true,
+  "__template": "event-type-app-card"
+}

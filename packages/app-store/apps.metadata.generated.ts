@@ -78,6 +78,7 @@ import posthog_config_json from "./posthog/config.json";
 import qr_code_config_json from "./qr_code/config.json";
 import raycast_config_json from "./raycast/config.json";
 import retell_ai_config_json from "./retell-ai/config.json";
+import revolutpayment_config_json from "./revolutpayment/config.json";
 import riverside_config_json from "./riverside/config.json";
 import roam_config_json from "./roam/config.json";
 import salesforce_config_json from "./salesforce/config.json";
@@ -191,6 +192,7 @@ export const appStoreMetadata = {
   qr_code: qr_code_config_json,
   raycast: raycast_config_json,
   "retell-ai": retell_ai_config_json,
+  revolutpayment: revolutpayment_config_json,
   riverside: riverside_config_json,
   roam: roam_config_json,
   salesforce: salesforce_config_json,

@@ -44,6 +44,8 @@
   },
   "devDependencies": {
     "@calcom/testing": "workspace:*",
-    "@calcom/types": "workspace:*"
+    "@calcom/types": "workspace:*",
+    "tsc-absolute": "1.0.0",
+    "typescript": "5.9.3"
   }
 }
