@@ -1,6 +1,7 @@
 import process from "node:process";
 import { getCspHeader, getCspNonce } from "@lib/csp";
 import { resolveLoggedOutHomeTarget } from "@lib/homeRedirect";
+import { readRuntimeHomeUsername } from "@lib/runtimeEnv";
 import { get } from "@vercel/edge-config";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
@@ -77,9 +78,10 @@ const proxy = async (req: NextRequest): Promise<NextResponse<unknown>> => {
     const hasSessionCookie = SESSION_COOKIES.some(
       (name) => reqWithEnrichedHeaders.cookies.get(name) !== undefined
     );
-    // HOME_USERNAME is read here, not in page.tsx: Server Components only see
-    // a build-time env snapshot, while the proxy runs with runtime env.
-    const homeTarget = resolveLoggedOutHomeTarget(hasSessionCookie, process.env.HOME_USERNAME);
+    // HOME_USERNAME is read from pid1's environ (see @lib/runtimeEnv): neither
+    // the bundled process.env nor the Next16 server process carries container
+    // env values — Server Components and middleware both see build-time data.
+    const homeTarget = resolveLoggedOutHomeTarget(hasSessionCookie, readRuntimeHomeUsername());
     if (homeTarget) {
       return NextResponse.redirect(new URL(homeTarget, reqWithEnrichedHeaders.url));
     }
