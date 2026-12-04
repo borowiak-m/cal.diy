@@ -1,4 +1,3 @@
-import process from "node:process";
 import { getServerSession } from "@calcom/features/auth/lib/getServerSession";
 import { checkOnboardingRedirect } from "@calcom/features/auth/lib/onboardingUtils";
 import { buildLegacyRequest } from "@lib/buildLegacyCtx";
@@ -10,7 +9,10 @@ const RedirectPage = async () => {
   const session = await getServerSession({ req: buildLegacyRequest(await headers(), await cookies()) });
 
   if (!session?.user?.id) {
-    redirect(getLoggedOutHomeRedirect(process.env.HOME_USERNAME));
+    // globalThis.process instead of the imported process: the bundler statically
+    // inlines `process.env.X` in Server Components at build time, which would
+    // freeze HOME_USERNAME to its (usually empty) build-time value.
+    redirect(getLoggedOutHomeRedirect(globalThis.process.env["HOME_USERNAME"]));
   }
 
   // Check if user needs onboarding and redirect before going to event-types
