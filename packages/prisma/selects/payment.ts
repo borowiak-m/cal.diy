@@ -1,6 +1,7 @@
 import type { Prisma } from "../client";
 
 export const paymentDataSelect = {
+  id: true,
   data: true,
   success: true,
   uid: true,
@@ -14,6 +15,7 @@ export const paymentDataSelect = {
     select: {
       id: true,
       uid: true,
+      paid: true,
       description: true,
       title: true,
       startTime: true,
