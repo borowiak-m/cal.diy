@@ -272,8 +272,9 @@ export async function sendOwnerAlert(lines: string[], now: Date): Promise<void> 
 function buildOwnerAlertText(lines: string[], now: Date): string {
   const header = `⚠️ caldiy: ${lines.length} unpaid booking(s) stuck >60min (reconciler ${now.toISOString()}):\n`;
   const omittedMarker = (count: number) => `… (+${count} more)`;
-  // Reserve room for the worst-case marker so truncation can never overflow.
-  const limit = TELEGRAM_MAX_MESSAGE_LENGTH - omittedMarker(lines.length).length;
+  // Reserve room for the worst-case marker plus its preceding newline so
+  // truncation can never overflow (4096 - marker - \n is the hard ceiling).
+  const limit = TELEGRAM_MAX_MESSAGE_LENGTH - omittedMarker(lines.length).length - 1;
   const included: string[] = [];
   let length = header.length;
   for (const line of lines) {
