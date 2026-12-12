@@ -6,7 +6,6 @@ import { Prisma } from "@calcom/prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleReconcileRequest,
-  RECONCILE_MAX_PAGES,
   RECONCILE_PAGE_ROTATION_MS,
   reconcileRevolutPayments,
 } from "../api/reconcile";
@@ -40,6 +39,51 @@ const mockedPrisma = prisma as unknown as {
 };
 const mockedHandlePaymentSuccess = vi.mocked(handlePaymentSuccess);
 const mockedGetRevolutOrder = vi.mocked(getRevolutOrder);
+
+type SqlFragmentLike = { sql: string; values: unknown[] };
+
+// Both raw queries interpolate one shared Prisma.sql fragment (the FROM/WHERE),
+// so a mocked $queryRaw call is [templateStrings, ...scalars | fragments].
+function isSqlFragment(value: unknown): value is SqlFragmentLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as SqlFragmentLike).sql === "string" &&
+    Array.isArray((value as SqlFragmentLike).values)
+  );
+}
+
+/** Full SQL text of a mocked $queryRaw call: fragments inline their text, scalars render as `?`. */
+function renderSql(call: unknown[]): string {
+  const strings = call[0] as TemplateStringsArray;
+  const args = call.slice(1);
+  let sql = strings[0] ?? "";
+  args.forEach((arg, index) => {
+    sql += isSqlFragment(arg) ? arg.sql : "?";
+    sql += strings[index + 1] ?? "";
+  });
+  return sql;
+}
+
+/** Bound values in execution order — shared fragments contribute their own values. */
+function boundValues(call: unknown[]): unknown[] {
+  return call.slice(1).flatMap((arg) => (isSqlFragment(arg) ? arg.values : [arg]));
+}
+
+function countCalls(): unknown[][] {
+  return mockedPrisma.$queryRaw.mock.calls.filter((call) => renderSql(call).includes("COUNT(*)"));
+}
+
+function idCalls(): unknown[][] {
+  return mockedPrisma.$queryRaw.mock.calls.filter((call) => !renderSql(call).includes("COUNT(*)"));
+}
+
+/** Routes the count query to `count` and the id query to `ids`. */
+function mockCountAndIds(count: number, ids: Array<{ id: number }> = [{ id: 7 }]): void {
+  mockedPrisma.$queryRaw.mockImplementation((...call: unknown[]) =>
+    Promise.resolve(renderSql(call).includes("COUNT(*)") ? [{ count }] : ids)
+  );
+}
 
 const credentials = {
   secretKey: "secret_abc",
@@ -80,7 +124,7 @@ describe("revolutpayment reconciler", () => {
     vi.clearAllMocks();
     vi.stubGlobal("fetch", fetchMock);
     fetchMock.mockResolvedValue({ ok: true, status: 200 });
-    mockedPrisma.$queryRaw.mockResolvedValue([{ id: 7 }]);
+    mockCountAndIds(1);
     mockedPrisma.payment.findMany.mockResolvedValue([candidatePayment()]);
     mockedPrisma.payment.update.mockResolvedValue(undefined);
     mockedPrisma.credential.findFirst.mockResolvedValue({ key: credentials });
@@ -102,9 +146,10 @@ describe("revolutpayment reconciler", () => {
     it("selects candidate ids with raw SQL that excludes dead-marked payments NULL-safely", async () => {
       await reconcileRevolutPayments(now);
 
-      expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
-      const [strings, ...bound] = mockedPrisma.$queryRaw.mock.calls[0];
-      const sql = strings.join("");
+      // The id query is preceded by the count query — same shared WHERE.
+      expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(idCalls()).toHaveLength(1);
+      const sql = renderSql(idCalls()[0]);
       expect(sql).toContain("IS DISTINCT FROM 'dead'");
       // The status literal is inline (BookingStatus.PENDING is @map("pending")),
       // while appId, the age floor, the limit and the page offset are the only
@@ -114,13 +159,70 @@ describe("revolutpayment reconciler", () => {
       expect(sql).toContain("OFFSET");
       expect(sql).toContain('ORDER BY b."createdAt" ASC');
       expect(sql).toContain('b."createdAt" <=');
+      expect(sql).toContain("::timestamp(3)");
+      const bound = boundValues(idCalls()[0]);
       expect(bound).toHaveLength(4);
       expect(bound[0]).toBe("revolutpayment");
       expect(bound[1]).toBe(new Date(now.getTime() - 15 * 60 * 1000).toISOString());
       expect(bound[2]).toBe(50);
-      expect(bound[3]).toBe(
-        (Math.floor(now.getTime() / RECONCILE_PAGE_ROTATION_MS) % RECONCILE_MAX_PAGES) * 50
-      );
+      // Default count is 1 ⇒ a single page ⇒ offset 0.
+      expect(bound[3]).toBe(0);
+    });
+
+    it("counts the eligible backlog with COUNT(*)::int before selecting ids", async () => {
+      await reconcileRevolutPayments(now);
+
+      expect(countCalls()).toHaveLength(1);
+      const sql = renderSql(countCalls()[0]);
+      expect(sql).toContain("COUNT(*)::int");
+      expect(sql).toContain("IS DISTINCT FROM 'dead'");
+    });
+
+    it("keeps the count and id queries on the same WHERE — no drift between the two", async () => {
+      await reconcileRevolutPayments(now);
+
+      const countSql = renderSql(countCalls()[0]);
+      const idSql = renderSql(idCalls()[0]);
+      for (const predicate of [
+        "IS DISTINCT FROM 'dead'",
+        "b.status = 'pending'",
+        'b."createdAt" <=',
+        "::timestamp(3)",
+      ]) {
+        expect(countSql).toContain(predicate);
+        expect(idSql).toContain(predicate);
+      }
+    });
+
+    it("uses offset 0 on every run while the backlog fits in one page", async () => {
+      mockCountAndIds(30); // ≤ 50 eligible rows ⇒ one page
+
+      await reconcileRevolutPayments(now);
+      await reconcileRevolutPayments(new Date(now.getTime() + RECONCILE_PAGE_ROTATION_MS));
+
+      const offsets = idCalls().map((call) => boundValues(call)[3]);
+      expect(offsets).toEqual([0, 0]);
+    });
+
+    it("rotates the window page across 5-minute buckets when the backlog spans pages", async () => {
+      mockCountAndIds(120); // 120 eligible rows ⇒ 3 pages of 50
+      const pages = Math.ceil(120 / 50);
+      const nowA = now;
+      const nowB = new Date(now.getTime() + RECONCILE_PAGE_ROTATION_MS);
+
+      await reconcileRevolutPayments(nowA);
+      await reconcileRevolutPayments(nowB);
+
+      const expectedOffset = (at: Date) =>
+        (Math.floor(at.getTime() / RECONCILE_PAGE_ROTATION_MS) % pages) * 50;
+      const [offsetA, offsetB] = idCalls().map((call) => boundValues(call)[3] as number);
+      expect(offsetA).toBe(expectedOffset(nowA));
+      expect(offsetB).toBe(expectedOffset(nowB));
+      expect(offsetA).not.toBe(offsetB);
+      for (const offset of [offsetA, offsetB]) {
+        expect(offset).toBeLessThan(120);
+        expect(offset % 50).toBe(0);
+      }
     });
 
     it("returns an all-zero summary without fetching candidates when no id matches", async () => {

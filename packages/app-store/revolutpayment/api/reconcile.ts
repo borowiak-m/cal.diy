@@ -21,8 +21,7 @@ export const RECONCILE_MIN_AGE_MS = 15 * 60 * 1000;
 export const RECONCILE_ALERT_AGE_MS = 60 * 60 * 1000;
 /** Page rotation matches the host's every-5-minutes cron: one page per run, cycling. */
 export const RECONCILE_PAGE_ROTATION_MS = 5 * 60 * 1000;
-/** Pages scanned across runs: 8 pages x MAX_CANDIDATES rows of eligible backlog. */
-export const RECONCILE_MAX_PAGES = 8;
+/** Rows fetched per run — also the page size of the rotating window. */
 const MAX_CANDIDATES = 50;
 /** Order states that can never complete — the payment is abandoned and gets the "dead" marker. */
 const TERMINAL_DEAD_STATES = new Set(["expired", "cancelled", "failed"]);
@@ -63,10 +62,12 @@ type CandidatePayment = {
  * exactly as they would have.
  *
  * Dead-marked payments (`data.reconciler = "dead"`) are excluded in SQL, and a
- * 15-minute age floor keeps fresh checkouts out of the window. Candidates come
- * oldest-first with a clock-derived page rotation, so no eligible row is
- * permanently starved: every eligible row is reached within
- * RECONCILE_MAX_PAGES runs.
+ * 15-minute age floor keeps fresh checkouts out (the webhook owns them).
+ * Candidates are oldest-first and the window page rotates every 5 minutes
+ * across a page count derived from the current eligible backlog — so a
+ * permanently-stuck head cannot starve the tail, small backlogs are processed
+ * in full every run, and rows ahead healing only move a row earlier in the
+ * order.
  */
 export async function reconcileRevolutPayments(now: Date = new Date()): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = {
@@ -79,20 +80,16 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
     alerted: 0,
   };
 
-  // Candidate ids first: the raw query excludes dead-marked payments in SQL
-  // (NULL-safe, so unmarked rows stay in) and floors out fresh checkouts under
-  // 15 minutes — the webhook owns them. Oldest-first still prioritizes the head
-  // of the backlog, and the window page rotates every run (clock-derived, no
-  // stored state), so a permanently-stuck head cannot starve the rows behind
-  // it — every eligible row is reached within RECONCILE_MAX_PAGES runs.
-  // Booking.createdAt is timestamp(3) storing UTC wall-clock (Prisma writes
-  // UTC); PostgreSQL ignores the Z designator when parsing into timestamp, so
-  // the comparison holds regardless of the session time zone.
+  // Candidate selection: one shared FROM/WHERE feeds both the count and the id
+  // query below so the two cannot drift. It excludes dead-marked payments in
+  // SQL (NULL-safe, so unmarked rows stay in) and floors out fresh checkouts
+  // under 15 minutes — the webhook owns them.
+  // The ::timestamp(3) cast keeps the <= comparison valid whatever parameter
+  // type Prisma sends (text/unknown/timestamp); PostgreSQL ignores the Z
+  // designator when parsing into timestamp(3) — the column stores UTC
+  // wall-clock (Prisma writes UTC), so the comparison is session-TZ independent.
   const ageFloor = new Date(now.getTime() - RECONCILE_MIN_AGE_MS);
-  const page = Math.floor(now.getTime() / RECONCILE_PAGE_ROTATION_MS) % RECONCILE_MAX_PAGES;
-  const pageOffset = page * MAX_CANDIDATES;
-  const candidateIds = await prisma.$queryRaw<Array<{ id: number }>>`
-    SELECT p.id
+  const eligibleFromWhere = Prisma.sql`
     FROM "Payment" p
     JOIN "Booking" b ON b.id = p."bookingId"
     WHERE p.success = false
@@ -100,7 +97,28 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       AND p."appId" = ${appConfig.slug}
       AND b.status = 'pending' -- lowercase on purpose: BookingStatus.PENDING is @map("pending") in schema.prisma
       AND (p.data #>> '{reconciler}') IS DISTINCT FROM 'dead'
-      AND b."createdAt" <= ${ageFloor.toISOString()}
+      AND b."createdAt" <= ${ageFloor.toISOString()}::timestamp(3)
+  `;
+  // Page count derived from the current eligible backlog, not a fixed cap:
+  // eligible ≤ MAX_CANDIDATES ⇒ a single page ⇒ offset 0, so a small backlog
+  // is processed in full on every run, and for any backlog size the pages
+  // cover the whole eligible set at count time. The window page still rotates
+  // one page per 5-minute run (clock-derived, no stored state), capping per-run
+  // work at MAX_CANDIDATES rows while a permanently-stuck head cannot starve
+  // the rows behind it — rows ahead healing only move a row earlier in the
+  // order.
+  const countRows = await prisma.$queryRaw<Array<{ count: number }>>`
+    SELECT COUNT(*)::int AS count
+    ${eligibleFromWhere}
+  `;
+  const eligible = countRows[0]?.count ?? 0;
+  const pages = Math.max(1, Math.ceil(eligible / MAX_CANDIDATES));
+  const page = Math.floor(now.getTime() / RECONCILE_PAGE_ROTATION_MS) % pages;
+  const pageOffset = page * MAX_CANDIDATES;
+  // Candidates oldest-first within the rotating window — same WHERE as the count.
+  const candidateIds = await prisma.$queryRaw<Array<{ id: number }>>`
+    SELECT p.id
+    ${eligibleFromWhere}
     ORDER BY b."createdAt" ASC, p.id ASC
     LIMIT ${MAX_CANDIDATES}
     OFFSET ${pageOffset}
