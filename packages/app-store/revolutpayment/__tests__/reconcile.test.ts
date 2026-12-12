@@ -4,7 +4,12 @@ import { HttpError as HttpCode } from "@calcom/lib/http-error";
 import prisma from "@calcom/prisma";
 import { Prisma } from "@calcom/prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleReconcileRequest, reconcileRevolutPayments } from "../api/reconcile";
+import {
+  handleReconcileRequest,
+  RECONCILE_MAX_PAGES,
+  RECONCILE_PAGE_ROTATION_MS,
+  reconcileRevolutPayments,
+} from "../api/reconcile";
 import { getRevolutOrder } from "../lib/revolutClient";
 
 vi.mock("@calcom/app-store/_utils/payments/handlePaymentSuccess", () => ({
@@ -102,16 +107,20 @@ describe("revolutpayment reconciler", () => {
       const sql = strings.join("");
       expect(sql).toContain("IS DISTINCT FROM 'dead'");
       // The status literal is inline (BookingStatus.PENDING is @map("pending")),
-      // while appId, the age floor and the limit are the only bound values.
+      // while appId, the age floor, the limit and the page offset are the only
+      // bound values.
       expect(sql).toContain("b.status = 'pending'");
       expect(sql).toContain("LIMIT");
+      expect(sql).toContain("OFFSET");
       expect(sql).toContain('ORDER BY b."createdAt" ASC');
       expect(sql).toContain('b."createdAt" <=');
-      expect(bound).toHaveLength(3);
+      expect(bound).toHaveLength(4);
       expect(bound[0]).toBe("revolutpayment");
-      expect(bound[1]).toBeInstanceOf(Date);
-      expect(bound[1].getTime()).toBe(now.getTime() - 15 * 60 * 1000);
+      expect(bound[1]).toBe(new Date(now.getTime() - 15 * 60 * 1000).toISOString());
       expect(bound[2]).toBe(50);
+      expect(bound[3]).toBe(
+        (Math.floor(now.getTime() / RECONCILE_PAGE_ROTATION_MS) % RECONCILE_MAX_PAGES) * 50
+      );
     });
 
     it("returns an all-zero summary without fetching candidates when no id matches", async () => {
