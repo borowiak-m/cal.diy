@@ -57,6 +57,10 @@ type CandidatePayment = {
  * still PENDING and calls `handlePaymentSuccess` when the order is completed —
  * the same release routine the webhook uses, so calendars/emails/webhooks fire
  * exactly as they would have.
+ *
+ * Dead-marked payments (`data.reconciler = "dead"`) are excluded in SQL so
+ * abandoned checkouts can never occupy the candidate window and starve older
+ * healable payments out of it.
  */
 export async function reconcileRevolutPayments(now: Date = new Date()): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = {
@@ -69,8 +73,26 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
     alerted: 0,
   };
 
+  // Candidate ids first: the raw query excludes dead-marked payments in SQL
+  // (NULL-safe, so unmarked rows stay in) — they would otherwise occupy the
+  // batch window forever and starve healable payments out of it.
+  const candidateIds = await prisma.$queryRaw<Array<{ id: number }>>`
+    SELECT p.id
+    FROM "Payment" p
+    JOIN "Booking" b ON b.id = p."bookingId"
+    WHERE p.success = false
+      AND p.refunded = false
+      AND p."appId" = ${appConfig.slug}
+      AND b.status = 'pending' -- lowercase on purpose: BookingStatus.PENDING is @map("pending") in schema.prisma
+      AND (p.data #>> '{reconciler}') IS DISTINCT FROM 'dead'
+    ORDER BY b."createdAt" DESC, p.id DESC
+    LIMIT ${MAX_CANDIDATES}
+  `;
+  if (candidateIds.length === 0) return summary;
+
   const candidates = await prisma.payment.findMany({
     where: {
+      id: { in: candidateIds.map((row) => row.id) },
       success: false,
       refunded: false,
       appId: appConfig.slug,
@@ -104,6 +126,7 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
   for (const payment of candidates) {
     const currentData = asJsonObject(payment.data);
     // Terminal-dead payments can never heal — skip before any API call.
+    // Belt-and-braces behind the SQL exclusion (a race or mock can still surface one).
     if (currentData.reconciler === "dead") {
       summary.dead += 1;
       continue;

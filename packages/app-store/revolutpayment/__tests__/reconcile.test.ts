@@ -13,6 +13,7 @@ vi.mock("@calcom/app-store/_utils/payments/handlePaymentSuccess", () => ({
 
 vi.mock("@calcom/prisma", () => ({
   default: {
+    $queryRaw: vi.fn(),
     payment: {
       findMany: vi.fn(),
       update: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock("../lib/revolutClient", () => ({
 }));
 
 const mockedPrisma = prisma as unknown as {
+  $queryRaw: ReturnType<typeof vi.fn>;
   payment: { findMany: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn> };
   credential: { findFirst: ReturnType<typeof vi.fn> };
 };
@@ -73,6 +75,7 @@ describe("revolutpayment reconciler", () => {
     vi.clearAllMocks();
     vi.stubGlobal("fetch", fetchMock);
     fetchMock.mockResolvedValue({ ok: true, status: 200 });
+    mockedPrisma.$queryRaw.mockResolvedValue([{ id: 7 }]);
     mockedPrisma.payment.findMany.mockResolvedValue([candidatePayment()]);
     mockedPrisma.payment.update.mockResolvedValue(undefined);
     mockedPrisma.credential.findFirst.mockResolvedValue({ key: credentials });
@@ -91,12 +94,48 @@ describe("revolutpayment reconciler", () => {
   });
 
   describe("reconcileRevolutPayments", () => {
-    it("queries only unpaid revolutpayment bookings that are still PENDING", async () => {
+    it("selects candidate ids with raw SQL that excludes dead-marked payments NULL-safely", async () => {
+      await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.$queryRaw).toHaveBeenCalledTimes(1);
+      const [strings, ...bound] = mockedPrisma.$queryRaw.mock.calls[0];
+      const sql = strings.join("");
+      expect(sql).toContain("IS DISTINCT FROM 'dead'");
+      // The status literal is inline (BookingStatus.PENDING is @map("pending")),
+      // while the appId and the limit are the only bound values.
+      expect(sql).toContain("b.status = 'pending'");
+      expect(sql).toContain("LIMIT");
+      expect(bound).toEqual(["revolutpayment", 50]);
+    });
+
+    it("returns an all-zero summary without fetching candidates when no id matches", async () => {
+      mockedPrisma.$queryRaw.mockResolvedValue([]);
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.payment.findMany).not.toHaveBeenCalled();
+      expect(mockedPrisma.credential.findFirst).not.toHaveBeenCalled();
+      expect(mockedGetRevolutOrder).not.toHaveBeenCalled();
+      expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(summary).toEqual({
+        scanned: 0,
+        fresh: 0,
+        healed: [],
+        awaiting: 0,
+        dead: 0,
+        errors: 0,
+        alerted: 0,
+      });
+    });
+
+    it("queries only the pre-selected ids: unpaid revolutpayment bookings that are still PENDING", async () => {
       await reconcileRevolutPayments(now);
 
       expect(mockedPrisma.payment.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
+            id: { in: [7] },
             success: false,
             refunded: false,
             appId: "revolutpayment",
@@ -165,6 +204,8 @@ describe("revolutpayment reconciler", () => {
       expect(summary).toMatchObject({ scanned: 1, fresh: 1, healed: [] });
     });
 
+    // Belt-and-braces behind the SQL exclusion: a dead row surfaced here
+    // models the race where the marker lands after the candidate id query.
     it("skips dead-marked candidates instantly — no Revolut call, no alert", async () => {
       mockedPrisma.payment.findMany.mockResolvedValue([
         { ...candidatePayment(90), data: { reconciler: "dead", checkout_url: "https://pay/ord-1" } },
