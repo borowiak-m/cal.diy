@@ -225,6 +225,26 @@ describe("revolutpayment reconciler", () => {
       }
     });
 
+    it("derives pages from the backlog size — large offsets beyond any fixed cap are reached", async () => {
+      // 1000 eligible rows ⇒ 20 pages. A fixed 8-page cap (the R5 HIGH) would
+      // compute 10 % 8 = 2 ⇒ offset 100 here, so this pin fails if it returns.
+      mockCountAndIds(1000);
+      const pages = Math.ceil(1000 / 50);
+      const nowA = new Date(10 * RECONCILE_PAGE_ROTATION_MS); // bucket 10 ⇒ page 10
+      const nowB = new Date(11 * RECONCILE_PAGE_ROTATION_MS); // bucket 11 ⇒ page 11
+
+      await reconcileRevolutPayments(nowA);
+      await reconcileRevolutPayments(nowB);
+
+      const [offsetA, offsetB] = idCalls().map((call) => boundValues(call)[3] as number);
+      expect(offsetA).toBe((Math.floor(nowA.getTime() / RECONCILE_PAGE_ROTATION_MS) % pages) * 50);
+      expect(offsetB).toBe((Math.floor(nowB.getTime() / RECONCILE_PAGE_ROTATION_MS) % pages) * 50);
+      expect(offsetA).toBe(500);
+      expect(offsetB).toBe(550);
+      // The R5 blind spot: offsets at or past index 400 must be reachable.
+      expect(Math.max(offsetA, offsetB)).toBeGreaterThanOrEqual(400);
+    });
+
     it("returns an all-zero summary without fetching candidates when no id matches", async () => {
       mockedPrisma.$queryRaw.mockResolvedValue([]);
 

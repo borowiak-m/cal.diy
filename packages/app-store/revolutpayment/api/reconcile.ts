@@ -66,8 +66,9 @@ type CandidatePayment = {
  * Candidates are oldest-first and the window page rotates every 5 minutes
  * across a page count derived from the current eligible backlog — so a
  * permanently-stuck head cannot starve the tail, small backlogs are processed
- * in full every run, and rows ahead healing only move a row earlier in the
- * order.
+ * in full every run. Rows ahead healing only move a row earlier in the order;
+ * a new payment inserted ahead shifts the window by one run, which the
+ * rotation recovers.
  */
 export async function reconcileRevolutPayments(now: Date = new Date()): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = {
@@ -106,7 +107,8 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
   // one page per 5-minute run (clock-derived, no stored state), capping per-run
   // work at MAX_CANDIDATES rows while a permanently-stuck head cannot starve
   // the rows behind it — rows ahead healing only move a row earlier in the
-  // order.
+  // order; a new payment inserted ahead shifts the window by one run, which
+  // the rotation recovers.
   const countRows = await prisma.$queryRaw<Array<{ count: number }>>`
     SELECT COUNT(*)::int AS count
     ${eligibleFromWhere}
