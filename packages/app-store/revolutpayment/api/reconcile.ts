@@ -7,8 +7,8 @@ import { safeStringify } from "@calcom/lib/safeStringify";
 import { getServerErrorFromUnknown } from "@calcom/lib/server/getServerErrorFromUnknown";
 import { distributedTracing } from "@calcom/lib/tracing/factory";
 import prisma from "@calcom/prisma";
+import { Prisma } from "@calcom/prisma/client";
 import { BookingStatus } from "@calcom/prisma/enums";
-import type { NextApiRequest, NextApiResponse } from "next";
 import appConfig from "../config.json";
 import { getRevolutOrder } from "../lib/revolutClient";
 import { appKeysSchema } from "../zod";
@@ -17,9 +17,13 @@ const log = logger.getSubLogger({ prefix: ["revolutpayment-reconcile"] });
 
 /** Payments younger than this are left alone — the webhook owns the fresh path (spec §4.5). */
 export const RECONCILE_MIN_AGE_MS = 15 * 60 * 1000;
-/** A payment still unconfirmed after this gets an owner alert (spec §4.5). */
+/** A payment still unconfirmed after this gets one owner alert, ever (spec §4.5). */
 export const RECONCILE_ALERT_AGE_MS = 60 * 60 * 1000;
 const MAX_CANDIDATES = 50;
+/** Order states that can never complete — the payment is abandoned and gets the "dead" marker. */
+const TERMINAL_DEAD_STATES = new Set(["expired", "cancelled", "failed"]);
+/** Telegram rejects messages longer than this. */
+const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 
 type Outcome = "healed" | "awaiting" | "error";
 
@@ -28,6 +32,7 @@ export type ReconcileSummary = {
   fresh: number;
   healed: number[];
   awaiting: number;
+  dead: number;
   errors: number;
   alerted: number;
 };
@@ -38,6 +43,7 @@ type CandidatePayment = {
   amount: number;
   currency: string;
   externalId: string;
+  data: unknown;
   booking: {
     createdAt: Date;
     userId: number | null;
@@ -53,7 +59,15 @@ type CandidatePayment = {
  * exactly as they would have.
  */
 export async function reconcileRevolutPayments(now: Date = new Date()): Promise<ReconcileSummary> {
-  const summary: ReconcileSummary = { scanned: 0, fresh: 0, healed: [], awaiting: 0, errors: 0, alerted: 0 };
+  const summary: ReconcileSummary = {
+    scanned: 0,
+    fresh: 0,
+    healed: [],
+    awaiting: 0,
+    dead: 0,
+    errors: 0,
+    alerted: 0,
+  };
 
   const candidates = await prisma.payment.findMany({
     where: {
@@ -62,7 +76,9 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       appId: appConfig.slug,
       booking: { status: BookingStatus.PENDING },
     },
-    orderBy: { id: "asc" },
+    // Newest bookings first so abandoned payments (terminal-dead orders) cannot
+    // starve healable ones out of the batch forever.
+    orderBy: { booking: { createdAt: "desc" } },
     take: MAX_CANDIDATES,
     select: {
       id: true,
@@ -70,6 +86,7 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       amount: true,
       currency: true,
       externalId: true,
+      data: true,
       booking: {
         select: {
           createdAt: true,
@@ -82,8 +99,15 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
 
   summary.scanned = candidates.length;
   const stuck: string[] = [];
+  const alertedPayments: { id: number; data: Record<string, Prisma.JsonValue> }[] = [];
 
   for (const payment of candidates) {
+    const currentData = asJsonObject(payment.data);
+    // Terminal-dead payments can never heal — skip before any API call.
+    if (currentData.reconciler === "dead") {
+      summary.dead += 1;
+      continue;
+    }
     // Payment has no timestamp column; the booking row carries the age.
     const bookedAt = payment.booking?.createdAt;
     const ageMs = bookedAt ? now.getTime() - bookedAt.getTime() : 0;
@@ -96,7 +120,7 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
     const ageMinutes = Math.round(ageMs / 60000);
     let outcome: Outcome;
     try {
-      outcome = await healPayment(payment);
+      outcome = await healPayment(payment, currentData);
     } catch (error) {
       outcome = "error";
       log.error(
@@ -118,30 +142,49 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       summary.errors += 1;
     }
 
-    if (ageMs > RECONCILE_ALERT_AGE_MS) {
+    if (ageMs > RECONCILE_ALERT_AGE_MS && !currentData.reconciler_alerted_at) {
       stuck.push(
         `payment #${payment.id} booking #${payment.bookingId} ${payment.amount} ${payment.currency} age ${ageMinutes}min order ${payment.externalId} (${outcome})`
       );
+      alertedPayments.push({ id: payment.id, data: currentData });
     }
   }
 
-  if (stuck.length > 0) {
-    summary.alerted = stuck.length;
+  if (alertedPayments.length > 0) {
+    summary.alerted = alertedPayments.length;
     await sendOwnerAlert(stuck, now);
+    for (const { id, data } of alertedPayments) {
+      try {
+        await prisma.payment.update({
+          where: { id },
+          data: { data: { ...data, reconciler_alerted_at: now.toISOString() } },
+        });
+      } catch (error) {
+        log.error(`Failed to persist alert marker for payment ${id}`, safeStringify(error));
+      }
+    }
   }
 
   return summary;
 }
 
 /** One payment's heal attempt. Throws on unexpected failures (caught by the caller). */
-async function healPayment(payment: CandidatePayment): Promise<Outcome> {
+async function healPayment(
+  payment: CandidatePayment,
+  currentData: Record<string, Prisma.JsonValue>
+): Promise<Outcome> {
   if (!payment.externalId) return "error";
 
   const teamId = payment.booking?.eventType?.teamId ?? null;
+  const userId = payment.booking?.userId ?? null;
+  if (teamId === null && userId === null) {
+    log.error(`Cannot look up Revolut credentials for payment ${payment.id}: no teamId or userId`);
+    return "error";
+  }
   const credential = await prisma.credential.findFirst({
     where: {
       type: appConfig.type,
-      ...(teamId ? { teamId } : { userId: payment.booking?.userId }),
+      ...(teamId !== null ? { teamId } : { userId }),
     },
     select: { key: true },
   });
@@ -153,6 +196,15 @@ async function healPayment(payment: CandidatePayment): Promise<Outcome> {
 
   const order = await getRevolutOrder(keyParsing.data, payment.externalId);
   if (order.state !== "completed") {
+    if (TERMINAL_DEAD_STATES.has(order.state)) {
+      // The order can never complete — remember that so future runs skip this
+      // payment without an API call. Merge so keys like checkout_url survive.
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: { data: { ...currentData, reconciler: "dead" } },
+      });
+      currentData.reconciler = "dead";
+    }
     log.debug(
       `Order ${payment.externalId} for payment ${payment.id} is ${order.state}, nothing to confirm yet`
     );
@@ -181,16 +233,22 @@ async function healPayment(payment: CandidatePayment): Promise<Outcome> {
     if (error instanceof HttpCode && error.statusCode === 200) {
       return "healed";
     }
+    // A P2025 from the atomic release claim means the webhook won the race —
+    // the payment is released either way.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+      return "healed";
+    }
     throw error;
   }
   return "healed";
 }
 
-/** Spec §4.5: >60 min still unconfirmed ⇒ one alert line, not per-booking noise. */
+/**
+ * Spec §4.5: >60 min still unconfirmed ⇒ one alert per stuck payment, ever
+ * (deduped via payment.data.reconciler_alerted_at), not per-run noise.
+ */
 export async function sendOwnerAlert(lines: string[], now: Date): Promise<void> {
-  const text = `⚠️ caldiy: ${lines.length} unpaid booking(s) stuck >60min (reconciler ${now.toISOString()}):\n${lines
-    .map((line) => `• ${line}`)
-    .join("\n")}`;
+  const text = buildOwnerAlertText(lines, now);
   log.error(text);
 
   const token = process.env.REVOLUT_ALERT_BOT_TOKEN;
@@ -210,6 +268,30 @@ export async function sendOwnerAlert(lines: string[], now: Date): Promise<void> 
   }
 }
 
+/** Fits the alert into Telegram's 4096-char message limit, reporting dropped lines. */
+function buildOwnerAlertText(lines: string[], now: Date): string {
+  const header = `⚠️ caldiy: ${lines.length} unpaid booking(s) stuck >60min (reconciler ${now.toISOString()}):\n`;
+  const omittedMarker = (count: number) => `… (+${count} more)`;
+  // Reserve room for the worst-case marker so truncation can never overflow.
+  const limit = TELEGRAM_MAX_MESSAGE_LENGTH - omittedMarker(lines.length).length;
+  const included: string[] = [];
+  let length = header.length;
+  for (const line of lines) {
+    const bullet = `• ${line}`;
+    const needed = (included.length > 0 ? 1 : 0) + bullet.length;
+    if (length + needed > limit) break;
+    included.push(bullet);
+    length += needed;
+  }
+  const omitted = lines.length - included.length;
+  return header + included.join("\n") + (omitted > 0 ? `\n${omittedMarker(omitted)}` : "");
+}
+
+function asJsonObject(value: unknown): Record<string, Prisma.JsonValue> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  return { ...(value as Record<string, Prisma.JsonValue>) };
+}
+
 function bearerToken(authorization: string | undefined): string | null {
   if (!authorization) return null;
   const [scheme, token] = authorization.split(" ");
@@ -224,30 +306,36 @@ function secretMatches(provided: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  if (req.method !== "GET" && req.method !== "POST") {
-    res.status(405).end();
-    return;
+export type ReconcileRequestResult = {
+  status: number;
+  body: ReconcileSummary | { message: string } | null;
+};
+
+/** Entry point for the /api/cron/revolut-reconcile route (App Router). */
+export async function handleReconcileRequest(
+  method: string | undefined,
+  authorization: string | undefined
+): Promise<ReconcileRequestResult> {
+  if (method !== "GET" && method !== "POST") {
+    return { status: 405, body: null };
   }
 
   const secret = process.env.REVOLUT_RECONCILE_SECRET;
   if (!secret) {
-    res.status(503).json({ message: "REVOLUT_RECONCILE_SECRET is not configured" });
-    return;
+    return { status: 503, body: { message: "REVOLUT_RECONCILE_SECRET is not configured" } };
   }
-  const provided = bearerToken(req.headers.authorization);
+  const provided = bearerToken(authorization);
   if (!provided || !secretMatches(provided, secret)) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
+    return { status: 401, body: { message: "Unauthorized" } };
   }
 
   try {
     const summary = await reconcileRevolutPayments();
     log.info(`Reconcile run: ${safeStringify(summary)}`);
-    res.status(200).json(summary);
+    return { status: 200, body: summary };
   } catch (error) {
     const err = getServerErrorFromUnknown(error);
     log.error(`Reconcile run failed: ${err.message}`);
-    res.status(500).json({ message: err.message });
+    return { status: 500, body: { message: err.message } };
   }
 }

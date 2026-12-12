@@ -20,7 +20,7 @@ import { safeStringify } from "@calcom/lib/safeStringify";
 import type { TraceContext } from "@calcom/lib/tracing";
 import { distributedTracing } from "@calcom/lib/tracing/factory";
 import prisma from "@calcom/prisma";
-import type { Prisma } from "@calcom/prisma/client";
+import { Prisma } from "@calcom/prisma/client";
 import { BookingStatus, WebhookTriggerEvents } from "@calcom/prisma/enums";
 import type { EventTypeMetadata } from "@calcom/prisma/zod-utils";
 
@@ -89,9 +89,15 @@ export async function handlePaymentSuccess(params: {
   if (requiresConfirmation) {
     delete bookingData.status;
   }
+  // success:false makes this $transaction the atomic release claim: a concurrent
+  // webhook + reconciler double-run loses it (P2025 below) and rolls back before
+  // any email/webhook/confirmation side effects. Accepted residual race window:
+  // for already-ACCEPTED bookings the calendar events created above run before
+  // the claim and are not rolled back.
   const paymentUpdate = prisma.payment.update({
     where: {
       id: paymentId,
+      success: false,
     },
     data: {
       success: true,
@@ -112,7 +118,18 @@ export async function handlePaymentSuccess(params: {
     },
   });
 
-  const [payment, updatedBooking] = await prisma.$transaction([paymentUpdate, bookingUpdate]);
+  const [payment, updatedBooking] = await prisma
+    .$transaction([paymentUpdate, bookingUpdate])
+    .catch((error: unknown) => {
+      // P2025 = the success:false claim matched no row — the payment was already
+      // released by another caller and this transaction rolled back untouched.
+      // Report it the same way as a normal release so callers (webhook ack,
+      // reconciler heal) treat it as success with zero side effects.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+        throw new HttpCode({ statusCode: 200, message: `Payment ${paymentId} was already released.` });
+      }
+      throw error;
+    });
 
   const platformClientParams = platformOAuthClient ? getPlatformParams(platformOAuthClient) : undefined;
   const teamId = await getTeamIdFromEventType({

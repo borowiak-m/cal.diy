@@ -2,9 +2,9 @@ import process from "node:process";
 import { handlePaymentSuccess } from "@calcom/app-store/_utils/payments/handlePaymentSuccess";
 import { HttpError as HttpCode } from "@calcom/lib/http-error";
 import prisma from "@calcom/prisma";
-import type { NextApiRequest, NextApiResponse } from "next";
+import { Prisma } from "@calcom/prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import reconcileHandler, { reconcileRevolutPayments } from "../api/reconcile";
+import { handleReconcileRequest, reconcileRevolutPayments } from "../api/reconcile";
 import { getRevolutOrder } from "../lib/revolutClient";
 
 vi.mock("@calcom/app-store/_utils/payments/handlePaymentSuccess", () => ({
@@ -15,6 +15,7 @@ vi.mock("@calcom/prisma", () => ({
   default: {
     payment: {
       findMany: vi.fn(),
+      update: vi.fn(),
     },
     credential: {
       findFirst: vi.fn(),
@@ -27,7 +28,7 @@ vi.mock("../lib/revolutClient", () => ({
 }));
 
 const mockedPrisma = prisma as unknown as {
-  payment: { findMany: ReturnType<typeof vi.fn> };
+  payment: { findMany: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn> };
   credential: { findFirst: ReturnType<typeof vi.fn> };
 };
 const mockedHandlePaymentSuccess = vi.mocked(handlePaymentSuccess);
@@ -49,6 +50,7 @@ function candidatePayment(ageMinutes = 20) {
     amount: 4900,
     currency: "EUR",
     externalId: "ord-1",
+    data: null,
     booking: {
       createdAt: new Date(now.getTime() - ageMinutes * 60 * 1000),
       userId: 3,
@@ -72,6 +74,7 @@ describe("revolutpayment reconciler", () => {
     vi.stubGlobal("fetch", fetchMock);
     fetchMock.mockResolvedValue({ ok: true, status: 200 });
     mockedPrisma.payment.findMany.mockResolvedValue([candidatePayment()]);
+    mockedPrisma.payment.update.mockResolvedValue(undefined);
     mockedPrisma.credential.findFirst.mockResolvedValue({ key: credentials });
     mockedGetRevolutOrder.mockResolvedValue(revolutOrder);
     mockedHandlePaymentSuccess.mockResolvedValue(undefined);
@@ -103,6 +106,18 @@ describe("revolutpayment reconciler", () => {
       );
     });
 
+    it("orders candidates newest-first by booking createdAt and selects payment data", async () => {
+      await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.payment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: { booking: { createdAt: "desc" } },
+          select: expect.objectContaining({ data: true }),
+          take: 50,
+        })
+      );
+    });
+
     it("self-heals a stale payment whose Revolut order is completed", async () => {
       const summary = await reconcileRevolutPayments(now);
 
@@ -127,6 +142,19 @@ describe("revolutpayment reconciler", () => {
       expect(summary).toMatchObject({ healed: [7], errors: 0, alerted: 0 });
     });
 
+    it("treats a P2025 from the atomic release claim as a successful heal", async () => {
+      mockedHandlePaymentSuccess.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError("Record to update not found.", {
+          code: "P2025",
+          clientVersion: "test",
+        })
+      );
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(summary).toMatchObject({ healed: [7], errors: 0, alerted: 0 });
+    });
+
     it("leaves fresh payments alone — the webhook owns the path inside 15 minutes", async () => {
       mockedPrisma.payment.findMany.mockResolvedValue([candidatePayment(5)]);
 
@@ -135,6 +163,37 @@ describe("revolutpayment reconciler", () => {
       expect(mockedGetRevolutOrder).not.toHaveBeenCalled();
       expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
       expect(summary).toMatchObject({ scanned: 1, fresh: 1, healed: [] });
+    });
+
+    it("skips dead-marked candidates instantly — no Revolut call, no alert", async () => {
+      mockedPrisma.payment.findMany.mockResolvedValue([
+        { ...candidatePayment(90), data: { reconciler: "dead", checkout_url: "https://pay/ord-1" } },
+      ]);
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.credential.findFirst).not.toHaveBeenCalled();
+      expect(mockedGetRevolutOrder).not.toHaveBeenCalled();
+      expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
+      expect(mockedPrisma.payment.update).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ scanned: 1, dead: 1, healed: [], errors: 0, alerted: 0 });
+    });
+
+    it("persists the dead marker merged with existing data when the order is terminal", async () => {
+      mockedGetRevolutOrder.mockResolvedValue({ ...revolutOrder, state: "expired" });
+      mockedPrisma.payment.findMany.mockResolvedValue([
+        { ...candidatePayment(20), data: { checkout_url: "https://pay/ord-1" } },
+      ]);
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.payment.update).toHaveBeenCalledTimes(1);
+      expect(mockedPrisma.payment.update).toHaveBeenCalledWith({
+        where: { id: 7 },
+        data: { data: { checkout_url: "https://pay/ord-1", reconciler: "dead" } },
+      });
+      expect(summary).toMatchObject({ awaiting: 1, healed: [], alerted: 0 });
     });
 
     it("does not confirm while the order is not completed yet", async () => {
@@ -165,6 +224,25 @@ describe("revolutpayment reconciler", () => {
       expect(summary).toMatchObject({ errors: 1, healed: [] });
     });
 
+    it("fails closed without a credential lookup when neither teamId nor userId is present", async () => {
+      mockedPrisma.payment.findMany.mockResolvedValue([
+        {
+          ...candidatePayment(20),
+          booking: {
+            createdAt: new Date(now.getTime() - 20 * 60 * 1000),
+            userId: null,
+            eventType: { teamId: null },
+          },
+        },
+      ]);
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(mockedPrisma.credential.findFirst).not.toHaveBeenCalled();
+      expect(mockedGetRevolutOrder).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ errors: 1, healed: [] });
+    });
+
     it("counts a Revolut API failure as an error without healing", async () => {
       mockedGetRevolutOrder.mockRejectedValue(new Error("Revolut API GET failed: HTTP 500"));
 
@@ -172,6 +250,23 @@ describe("revolutpayment reconciler", () => {
 
       expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
       expect(summary).toMatchObject({ errors: 1, healed: [] });
+    });
+
+    it("isolates per-payment errors — a failing candidate does not block the next one", async () => {
+      mockedPrisma.payment.findMany.mockResolvedValue([
+        { ...candidatePayment(20), id: 7, externalId: "ord-1" },
+        { ...candidatePayment(20), id: 8, bookingId: 12, externalId: "ord-2" },
+      ]);
+      mockedGetRevolutOrder
+        .mockRejectedValueOnce(new Error("Revolut API GET failed: HTTP 500"))
+        .mockResolvedValueOnce({ ...revolutOrder, id: "ord-2" });
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(summary.errors).toBe(1);
+      expect(summary.healed).toEqual([8]);
+      expect(mockedHandlePaymentSuccess).toHaveBeenCalledTimes(1);
+      expect(mockedHandlePaymentSuccess).toHaveBeenCalledWith(expect.objectContaining({ paymentId: 8 }));
     });
 
     it("alerts (log only, no Telegram configured) when a payment is stuck past 60 minutes", async () => {
@@ -202,6 +297,55 @@ describe("revolutpayment reconciler", () => {
       );
     });
 
+    it("alerts each stuck payment only once — already-alerted ones send nothing", async () => {
+      process.env.REVOLUT_ALERT_BOT_TOKEN = "bot_token";
+      process.env.REVOLUT_ALERT_CHAT_ID = "42";
+      mockedGetRevolutOrder.mockResolvedValue({ ...revolutOrder, state: "pending" });
+      mockedPrisma.payment.findMany.mockResolvedValue([
+        { ...candidatePayment(90), id: 7, data: { reconciler_alerted_at: "2026-12-07T10:00:00.000Z" } },
+        { ...candidatePayment(70), id: 8, bookingId: 12, externalId: "ord-2" },
+      ]);
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(summary).toMatchObject({ awaiting: 2, alerted: 1 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(sent.text).toContain("payment #8 booking #12");
+      expect(sent.text).not.toContain("payment #7");
+      // Only the freshly alerted payment is marked, merged with existing data.
+      const alertWrites = mockedPrisma.payment.update.mock.calls.filter(
+        ([args]) => args.data.data?.reconciler_alerted_at
+      );
+      expect(alertWrites).toHaveLength(1);
+      expect(alertWrites[0][0]).toMatchObject({
+        where: { id: 8 },
+        data: { data: { reconciler_alerted_at: expect.any(String) } },
+      });
+    });
+
+    it("keeps the Telegram alert within the 4096-char limit and reports omitted lines", async () => {
+      process.env.REVOLUT_ALERT_BOT_TOKEN = "bot_token";
+      process.env.REVOLUT_ALERT_CHAT_ID = "42";
+      mockedGetRevolutOrder.mockResolvedValue({ ...revolutOrder, state: "pending" });
+      mockedPrisma.payment.findMany.mockResolvedValue(
+        Array.from({ length: 100 }, (_, index) => ({
+          ...candidatePayment(90),
+          id: index + 1,
+          bookingId: 200 + index,
+          externalId: `ord-${index}-${"x".repeat(120)}`,
+        }))
+      );
+
+      const summary = await reconcileRevolutPayments(now);
+
+      expect(summary.alerted).toBe(100);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(sent.text.length).toBeLessThanOrEqual(4096);
+      expect(sent.text).toMatch(/\(\+\d+ more\)/);
+    });
+
     it("does not alert for a payment that was healed inside the alert window", async () => {
       const summary = await reconcileRevolutPayments(now);
 
@@ -210,77 +354,51 @@ describe("revolutpayment reconciler", () => {
     });
   });
 
-  describe("handler", () => {
-    function req(method: string, authorization?: string): NextApiRequest {
-      return { method, headers: authorization ? { authorization } : {} } as unknown as NextApiRequest;
-    }
-
-    function createRes() {
-      const res = {
-        status: vi.fn(),
-        json: vi.fn(),
-        end: vi.fn(),
-      };
-      res.status.mockReturnValue(res);
-      res.json.mockReturnValue(res);
-      res.end.mockReturnValue(res);
-      return res;
-    }
-
+  describe("handleReconcileRequest", () => {
     it("answers 405 for methods other than GET/POST", async () => {
-      const res = createRes();
+      const result = await handleReconcileRequest("PUT", "Bearer cron_secret_value");
 
-      await reconcileHandler(req("PUT"), res as unknown as NextApiResponse);
-
-      expect(res.status).toHaveBeenCalledWith(405);
+      expect(result).toEqual({ status: 405, body: null });
       expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
     });
 
     it("fails closed with 503 when no cron secret is configured", async () => {
       delete process.env.REVOLUT_RECONCILE_SECRET;
-      const res = createRes();
 
-      await reconcileHandler(req("GET", "Bearer cron_secret_value"), res as unknown as NextApiResponse);
+      const result = await handleReconcileRequest("GET", "Bearer cron_secret_value");
 
-      expect(res.status).toHaveBeenCalledWith(503);
+      expect(result.status).toBe(503);
       expect(mockedPrisma.payment.findMany).not.toHaveBeenCalled();
     });
 
     it("rejects a wrong bearer token with 401", async () => {
-      const res = createRes();
+      const result = await handleReconcileRequest("GET", "Bearer nope");
 
-      await reconcileHandler(req("GET", "Bearer nope"), res as unknown as NextApiResponse);
-
-      expect(res.status).toHaveBeenCalledWith(401);
+      expect(result.status).toBe(401);
       expect(mockedPrisma.payment.findMany).not.toHaveBeenCalled();
     });
 
     it("rejects a missing authorization header with 401", async () => {
-      const res = createRes();
+      const result = await handleReconcileRequest("GET", undefined);
 
-      await reconcileHandler(req("GET"), res as unknown as NextApiResponse);
-
-      expect(res.status).toHaveBeenCalledWith(401);
+      expect(result.status).toBe(401);
       expect(mockedPrisma.payment.findMany).not.toHaveBeenCalled();
     });
 
     it("runs the reconcile and answers 200 with the summary", async () => {
-      const res = createRes();
-
-      await reconcileHandler(req("POST", "Bearer cron_secret_value"), res as unknown as NextApiResponse);
+      const result = await handleReconcileRequest("POST", "Bearer cron_secret_value");
 
       expect(mockedPrisma.payment.findMany).toHaveBeenCalledTimes(1);
-      expect(res.status).toHaveBeenCalledWith(200);
-      expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ scanned: 1, healed: [7], alerted: 0 }));
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ scanned: 1, healed: [7], alerted: 0 });
     });
 
     it("answers 500 when the reconcile run blows up", async () => {
       mockedPrisma.payment.findMany.mockRejectedValue(new Error("db down"));
-      const res = createRes();
 
-      await reconcileHandler(req("GET", "Bearer cron_secret_value"), res as unknown as NextApiResponse);
+      const result = await handleReconcileRequest("GET", "Bearer cron_secret_value");
 
-      expect(res.status).toHaveBeenCalledWith(500);
+      expect(result.status).toBe(500);
       expect(mockedHandlePaymentSuccess).not.toHaveBeenCalled();
     });
   });
