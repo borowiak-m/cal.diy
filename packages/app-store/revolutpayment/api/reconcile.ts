@@ -58,9 +58,10 @@ type CandidatePayment = {
  * the same release routine the webhook uses, so calendars/emails/webhooks fire
  * exactly as they would have.
  *
- * Dead-marked payments (`data.reconciler = "dead"`) are excluded in SQL so
- * abandoned checkouts can never occupy the candidate window and starve older
- * healable payments out of it.
+ * Dead-marked payments (`data.reconciler = "dead"`) are excluded in SQL, and a
+ * 15-minute age floor keeps fresh checkouts out of the window. The window is
+ * oldest-first, so the healable backlog is always reached: a starved old
+ * payment is selected (and healed or alerted) before newer rows.
  */
 export async function reconcileRevolutPayments(now: Date = new Date()): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = {
@@ -74,8 +75,11 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
   };
 
   // Candidate ids first: the raw query excludes dead-marked payments in SQL
-  // (NULL-safe, so unmarked rows stay in) — they would otherwise occupy the
-  // batch window forever and starve healable payments out of it.
+  // (NULL-safe, so unmarked rows stay in) and floors out fresh checkouts under
+  // 15 minutes — the webhook owns them. Oldest-first drains the backlog from the
+  // old end: a starved old payment is always selected first, so it is healed or
+  // alerted instead of outranked by newer rows.
+  const ageFloor = new Date(now.getTime() - RECONCILE_MIN_AGE_MS);
   const candidateIds = await prisma.$queryRaw<Array<{ id: number }>>`
     SELECT p.id
     FROM "Payment" p
@@ -85,7 +89,8 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       AND p."appId" = ${appConfig.slug}
       AND b.status = 'pending' -- lowercase on purpose: BookingStatus.PENDING is @map("pending") in schema.prisma
       AND (p.data #>> '{reconciler}') IS DISTINCT FROM 'dead'
-    ORDER BY b."createdAt" DESC, p.id DESC
+      AND b."createdAt" <= ${ageFloor}
+    ORDER BY b."createdAt" ASC, p.id ASC
     LIMIT ${MAX_CANDIDATES}
   `;
   if (candidateIds.length === 0) return summary;
@@ -98,10 +103,6 @@ export async function reconcileRevolutPayments(now: Date = new Date()): Promise<
       appId: appConfig.slug,
       booking: { status: BookingStatus.PENDING },
     },
-    // Newest bookings first so abandoned payments (terminal-dead orders) cannot
-    // starve healable ones out of the batch forever.
-    orderBy: { booking: { createdAt: "desc" } },
-    take: MAX_CANDIDATES,
     select: {
       id: true,
       bookingId: true,

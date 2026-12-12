@@ -102,10 +102,16 @@ describe("revolutpayment reconciler", () => {
       const sql = strings.join("");
       expect(sql).toContain("IS DISTINCT FROM 'dead'");
       // The status literal is inline (BookingStatus.PENDING is @map("pending")),
-      // while the appId and the limit are the only bound values.
+      // while appId, the age floor and the limit are the only bound values.
       expect(sql).toContain("b.status = 'pending'");
       expect(sql).toContain("LIMIT");
-      expect(bound).toEqual(["revolutpayment", 50]);
+      expect(sql).toContain('ORDER BY b."createdAt" ASC');
+      expect(sql).toContain('b."createdAt" <=');
+      expect(bound).toHaveLength(3);
+      expect(bound[0]).toBe("revolutpayment");
+      expect(bound[1]).toBeInstanceOf(Date);
+      expect(bound[1].getTime()).toBe(now.getTime() - 15 * 60 * 1000);
+      expect(bound[2]).toBe(50);
     });
 
     it("returns an all-zero summary without fetching candidates when no id matches", async () => {
@@ -145,16 +151,13 @@ describe("revolutpayment reconciler", () => {
       );
     });
 
-    it("orders candidates newest-first by booking createdAt and selects payment data", async () => {
+    it("does not re-order or re-limit in findMany — the raw SQL already orders and limits", async () => {
       await reconcileRevolutPayments(now);
 
-      expect(mockedPrisma.payment.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          orderBy: { booking: { createdAt: "desc" } },
-          select: expect.objectContaining({ data: true }),
-          take: 50,
-        })
-      );
+      const findManyArgs = mockedPrisma.payment.findMany.mock.calls[0][0];
+      expect(findManyArgs.orderBy).toBeUndefined();
+      expect(findManyArgs.take).toBeUndefined();
+      expect(findManyArgs.select).toEqual(expect.objectContaining({ data: true }));
     });
 
     it("self-heals a stale payment whose Revolut order is completed", async () => {
