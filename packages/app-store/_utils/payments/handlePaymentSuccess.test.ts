@@ -80,6 +80,9 @@ vi.mock("@calcom/features/calendars/lib/CalendarManager", () => ({
   deleteEvent: vi.fn().mockResolvedValue({}),
 }));
 
+import { sendScheduledEmailsAndSMS } from "@calcom/emails/email-manager";
+import { handleBookingRequested } from "@calcom/features/bookings/lib/handleBookingRequested";
+import { handleConfirmation } from "@calcom/features/bookings/lib/handleConfirmation";
 import { getBooking } from "@calcom/features/bookings/lib/payment/getBooking";
 import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
 import { WebhookVersion } from "@calcom/features/webhooks/lib/interface/IWebhookRepository";
@@ -87,6 +90,7 @@ import sendPayload from "@calcom/features/webhooks/lib/sendOrSchedulePayload";
 import { getTeamIdFromEventType } from "@calcom/lib/getTeamIdFromEventType";
 import type { TraceContext } from "@calcom/lib/tracing";
 import prisma from "@calcom/prisma";
+import { Prisma } from "@calcom/prisma/client";
 
 describe("handlePaymentSuccess", () => {
   const mockBookingId = 1;
@@ -298,5 +302,37 @@ describe("handlePaymentSuccess", () => {
         }),
       })
     );
+  });
+
+  it("treats the second release call for an already-success payment as success: throws 200 and performs no booking update", async () => {
+    // The success:false claim in the release transaction fails with P2025 when
+    // another caller (webhook vs reconciler) already released the payment and
+    // the transaction rolled back untouched.
+    const alreadyClaimed = new Prisma.PrismaClientKnownRequestError("Record to update not found.", {
+      code: "P2025",
+      clientVersion: "test",
+    });
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce(alreadyClaimed);
+
+    await expect(
+      handlePaymentSuccess({
+        paymentId: mockPaymentId,
+        appSlug: "stripe",
+        bookingId: mockBookingId,
+        traceContext: mockTraceContext,
+      })
+    ).rejects.toMatchObject({ statusCode: 200, message: expect.stringContaining("already released") });
+
+    // The claim is the durable write and only matches a still-unreleased payment…
+    expect(prisma.payment.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: mockPaymentId, success: false } })
+    );
+    // …and the losing caller performs no booking update (transaction rolled
+    // back) or any other release side effect.
+    expect(handleConfirmation).not.toHaveBeenCalled();
+    expect(handleBookingRequested).not.toHaveBeenCalled();
+    expect(sendScheduledEmailsAndSMS).not.toHaveBeenCalled();
+    expect(getWebhooks).not.toHaveBeenCalled();
+    expect(sendPayload).not.toHaveBeenCalled();
   });
 });
