@@ -39,6 +39,7 @@ import { getUsernameList } from "@calcom/features/eventtypes/lib/defaultEvents";
 import { getEventName, updateHostInEventName } from "@calcom/features/eventtypes/lib/eventNaming";
 import { getFullName } from "@calcom/features/form-builder/utils";
 import type { HashedLinkService } from "@calcom/features/hashedLink/lib/service/HashedLinkService";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import { ProfileRepository } from "@calcom/features/profile/repositories/ProfileRepository";
 import { handleAnalyticsEvents } from "@calcom/features/tasker/tasks/analytics/handleAnalyticsEvents";
 import type { UserRepository } from "@calcom/features/users/repositories/UserRepository";
@@ -2439,6 +2440,13 @@ async function handler(
       isDryRun,
       traceContext,
     });
+
+    if (!isDryRun) {
+      void notifyOwnerOfBooking(
+        eventTrigger === WebhookTriggerEvents.BOOKING_RESCHEDULED ? "rescheduled" : "created",
+        webhookData
+      );
+    }
   }
 
   if (!booking) throw new HttpError({ statusCode: 400, message: "Booking failed" });

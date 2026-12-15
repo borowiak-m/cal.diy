@@ -2,6 +2,7 @@ import { eventTypeAppMetadataOptionalSchema } from "@calcom/app-store/zod-utils"
 import { sendScheduledEmailsAndSMS } from "@calcom/emails/email-manager";
 import type { EventManagerUser } from "@calcom/features/bookings/lib/EventManager";
 import EventManager from "@calcom/features/bookings/lib/EventManager";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
 import { scheduleTrigger } from "@calcom/features/webhooks/lib/scheduleTrigger";
 import sendPayload from "@calcom/features/webhooks/lib/sendOrSchedulePayload";
@@ -430,6 +431,8 @@ export async function handleConfirmation(args: {
     );
 
     await Promise.all(promises);
+
+    void notifyOwnerOfBooking("created", payload);
   } catch (error) {
     // Silently fail
     console.error(error);
