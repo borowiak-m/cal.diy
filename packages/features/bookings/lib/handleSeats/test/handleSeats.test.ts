@@ -34,9 +34,7 @@ describe("handleSeats", () => {
   setupAndTeardown();
 
   describe("Correct parameters being passed into handleSeats from handleNewBooking", () => {
-    vi.mock("./handleSeats");
-
-    test("On new booking handleSeats is not called", async () => {
+    test("On new booking handleSeats is called once", async () => {
       const handleNewBooking = getNewBookingHandler();
       const spy = vi.spyOn(handleSeatsModule, "default");
       spy.mockClear();
