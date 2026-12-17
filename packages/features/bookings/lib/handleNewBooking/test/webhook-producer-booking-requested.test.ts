@@ -46,6 +46,15 @@ vi.mock("@calcom/features/webhooks/lib/service/WebhookTaskerProducerService", ()
   return { WebhookTaskerProducerService: MockProducer };
 });
 
+// Call-site pin for the owner Telegram ping (issue #15): the booking flow must
+// invoke notifyOwnerOfBooking — module-level mock, no network, no env needed.
+const mockTgNotify = vi.hoisted(() => ({
+  notifyOwnerOfBooking: vi.fn(),
+  buildBookingTelegramMessage: vi.fn(() => "message"),
+}));
+
+vi.mock("@calcom/features/notifications/telegram-booking-notify", () => mockTgNotify);
+
 import {
   BookingLocations,
   createBookingScenario,
@@ -80,6 +89,7 @@ describe("Webhook Producer – BOOKING_REQUESTED", () => {
 
   beforeEach(() => {
     resetMockWebhookProducer(mockWebhookProducer);
+    mockTgNotify.notifyOwnerOfBooking.mockClear();
   });
 
   describe("Fresh booking with confirmation required", () => {
@@ -158,6 +168,12 @@ describe("Webhook Producer – BOOKING_REQUESTED", () => {
 
         expectWebhookProducerNotCalled(mockWebhookProducer, "queueBookingCreatedWebhook");
         expectWebhookProducerNotCalled(mockWebhookProducer, "queueBookingRescheduledWebhook");
+
+        // Call-site pin: the unpaid PENDING booking pings the owner as "requested".
+        expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledWith(
+          "requested",
+          expect.objectContaining({ uid: createdBooking.uid })
+        );
 
         expectBookingRequestedEmails({ booker, organizer, emails });
       },
@@ -321,6 +337,12 @@ describe("Webhook Producer – BOOKING_REQUESTED", () => {
         });
 
         expectWebhookProducerNotCalled(mockWebhookProducer, "queueBookingRequestedWebhook");
+
+        // Call-site pin: auto-confirmed booking pings the owner as "created".
+        expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledWith(
+          "created",
+          expect.objectContaining({ uid: createdBooking.uid })
+        );
       },
       timeout
     );

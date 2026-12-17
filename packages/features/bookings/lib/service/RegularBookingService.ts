@@ -2255,6 +2255,13 @@ async function handler(
     ...(assignmentReason ? { assignmentReason: [assignmentReason] } : {}),
   };
 
+  // Unpaid bookings that need confirmation sit PENDING until the owner acts —
+  // the paid path pings via handleBookingRequested (handlePaymentSuccess),
+  // so without this the bookings needing action were the ones never pinged.
+  if (!isConfirmedByDefault && !bookingRequiresPayment && !isDryRun) {
+    void notifyOwnerOfBooking("requested", webhookData);
+  }
+
   if (bookingRequiresPayment) {
     tracingLogger.debug(`Booking ${organizerUser.username} requires payment`);
     // Load credentials.app.categories

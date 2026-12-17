@@ -415,6 +415,10 @@ export async function handleConfirmation(args: {
       ...(platformClientParams ? platformClientParams : {}),
     };
 
+    // Ping as soon as the payload exists: a later webhook/schedule failure
+    // (caught below) or a slow subscriber must not swallow or delay it.
+    void notifyOwnerOfBooking("created", payload);
+
     const promises = subscribersBookingCreated.map((sub) =>
       sendPayload(
         sub.secret,
@@ -431,8 +435,6 @@ export async function handleConfirmation(args: {
     );
 
     await Promise.all(promises);
-
-    void notifyOwnerOfBooking("created", payload);
   } catch (error) {
     // Silently fail
     console.error(error);
