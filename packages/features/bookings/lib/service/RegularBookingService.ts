@@ -2441,9 +2441,10 @@ async function handler(
       traceContext,
     });
 
-    // Ping as soon as the payload exists: a later webhook/schedule failure
-    // (caught below) or a slow subscriber must not swallow or delay it.
-    // Recurring series ping only the first occurrence, like the emails do.
+    // Ping after the payload exists and after the awaited webhook trigger:
+    // the trigger catches its own errors, so it can delay this ping (slow
+    // subscriber) but not swallow it. Recurring series ping only the first
+    // occurrence, like the emails do.
     if (!isDryRun && isNormalBookingOrFirstRecurringSlot) {
       void notifyOwnerOfBooking(
         eventTrigger === WebhookTriggerEvents.BOOKING_RESCHEDULED ? "rescheduled" : "created",

@@ -415,8 +415,10 @@ export async function handleConfirmation(args: {
       ...(platformClientParams ? platformClientParams : {}),
     };
 
-    // Ping as soon as the payload exists: a later webhook/schedule failure
-    // (caught below) or a slow subscriber must not swallow or delay it.
+    // Ping before the webhook sends below: a slow subscriber cannot delay it
+    // and the sends' own .catch keeps them from swallowing it. The awaited
+    // scheduling work above still runs first — a rejection there (caught
+    // below) skips the ping, as it skips everything after it.
     void notifyOwnerOfBooking("created", payload);
 
     const promises = subscribersBookingCreated.map((sub) =>
