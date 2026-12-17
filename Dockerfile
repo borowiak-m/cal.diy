@@ -70,6 +70,24 @@ COPY --from=builder /calcom/packages/prisma/schema.prisma ./prisma/schema.prisma
 COPY scripts scripts
 RUN chmod +x scripts/*
 
+# Cross-build support: the builder stage runs natively on $BUILDPLATFORM, so
+# copied node_modules carry build-arch native binaries (addons, Prisma engines,
+# @next/swc). This stage runs on the TARGET platform — re-link here so every
+# native artifact is fetched/built for the machine that will run it.
+#
+# The root `postinstall` (husky + `turbo run post-install`) is suppressed for
+# this install only. Everything it generates (app-store maps, Prisma client with
+# engineType=client, zod/kysely types, platform package builds) is
+# arch-independent and was already produced natively in `builder` and copied
+# above. Re-running it here would execute it under QEMU emulation on a
+# cross-build, where the app-store generator's x64 Biome binary segfaults.
+# Dependency build scripts (native addons) still run as normal.
+RUN cp package.json /tmp/package.json.orig \
+  && node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));delete p.scripts.postinstall;fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")' \
+  && status=0 && { yarn install || status=$?; } \
+  ; mv /tmp/package.json.orig package.json \
+  && if [ "${status:-1}" -ne 0 ]; then for f in /tmp/xfs-*/build.log; do echo "===INNER $f==="; cat "$f" 2>/dev/null; done; exit 1; fi
+
 # Save value used during this build stage. If NEXT_PUBLIC_WEBAPP_URL and BUILT_NEXT_PUBLIC_WEBAPP_URL differ at
 # run-time, then start.sh will find/replace static values again.
 ENV NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL \
