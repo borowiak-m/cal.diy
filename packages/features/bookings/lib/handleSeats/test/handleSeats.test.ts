@@ -30,6 +30,17 @@ import { BookingStatus } from "@calcom/prisma/enums";
 import { getNewBookingHandler } from "../../handleNewBooking/test/getNewBookingHandler";
 import * as handleSeatsModule from "../handleSeats";
 
+// Call-site pin for the owner Telegram ping (issue #15): a seat join on an
+// existing booking returns before the main handler's ping sites, so it must
+// ping alongside the webhook it fires in handleSeats.
+const mockTgNotify = vi.hoisted(() => ({
+  notifyOwnerOfBooking: vi.fn(),
+  buildBookingTelegramMessage: vi.fn(() => "message"),
+}));
+
+vi.mock("@calcom/features/notifications/telegram-booking-notify", () => mockTgNotify);
+
+
 describe("handleSeats", () => {
   setupAndTeardown();
 
@@ -489,6 +500,8 @@ describe("handleSeats", () => {
           },
         });
 
+        mockTgNotify.notifyOwnerOfBooking.mockClear();
+
         await handleNewBooking({
           bookingData: mockBookingData,
         });
@@ -510,6 +523,12 @@ describe("handleSeats", () => {
             data: expect.any(Object),
             bookingId: bookingId,
           })
+        );
+
+        // Call-site pin: seat join pings the owner as "created" for this booking.
+        expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledWith(
+          "created",
+          expect.objectContaining({ bookingId: bookingId })
         );
       });
 

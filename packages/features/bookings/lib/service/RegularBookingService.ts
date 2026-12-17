@@ -2255,13 +2255,6 @@ async function handler(
     ...(assignmentReason ? { assignmentReason: [assignmentReason] } : {}),
   };
 
-  // Unpaid bookings that need confirmation sit PENDING until the owner acts —
-  // the paid path pings via handleBookingRequested (handlePaymentSuccess),
-  // so without this the bookings needing action were the ones never pinged.
-  if (!isConfirmedByDefault && !bookingRequiresPayment && !isDryRun) {
-    void notifyOwnerOfBooking("requested", webhookData);
-  }
-
   if (bookingRequiresPayment) {
     tracingLogger.debug(`Booking ${organizerUser.username} requires payment`);
     // Load credentials.app.categories
@@ -2448,7 +2441,10 @@ async function handler(
       traceContext,
     });
 
-    if (!isDryRun) {
+    // Ping as soon as the payload exists: a later webhook/schedule failure
+    // (caught below) or a slow subscriber must not swallow or delay it.
+    // Recurring series ping only the first occurrence, like the emails do.
+    if (!isDryRun && isNormalBookingOrFirstRecurringSlot) {
       void notifyOwnerOfBooking(
         eventTrigger === WebhookTriggerEvents.BOOKING_RESCHEDULED ? "rescheduled" : "created",
         webhookData
@@ -2457,6 +2453,20 @@ async function handler(
   }
 
   if (!booking) throw new HttpError({ statusCode: 400, message: "Booking failed" });
+
+  // Unpaid bookings that need confirmation sit PENDING until the owner acts —
+  // the paid path pings via handleBookingRequested (handlePaymentSuccess), so
+  // without this the bookings needing action were the ones never pinged.
+  // Placed after the booking-existence check; recurring series ping only the
+  // first occurrence (isNormalBookingOrFirstRecurringSlot), like emails do.
+  if (
+    !isConfirmedByDefault &&
+    !bookingRequiresPayment &&
+    !isDryRun &&
+    isNormalBookingOrFirstRecurringSlot
+  ) {
+    void notifyOwnerOfBooking("requested", webhookData);
+  }
 
   try {
     if (!isDryRun) {
