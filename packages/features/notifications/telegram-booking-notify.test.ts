@@ -104,6 +104,17 @@ describe("buildBookingTelegramMessage", () => {
     expect(text.split("\n")[0]).toBe("⚠️ Booking request — 15 Min Meeting");
   });
 
+  it("renders the confirmed variant header with the shared body", () => {
+    const confirmed = buildBookingTelegramMessage("confirmed", makePayload());
+    const created = buildBookingTelegramMessage("created", makePayload());
+
+    expect(confirmed.split("\n")[0]).toBe("✅ Confirmed — 15 Min Meeting");
+    // Only the header differs from the created variant; the rest is shared.
+    expect(confirmed.split("\n").slice(1)).toEqual(created.split("\n").slice(1));
+    expect(confirmed).toContain("👤 Alice Example · alice@example.com");
+    expect(confirmed).toContain("http://app.cal.local:3000/booking/uid-1");
+  });
+
   it("truncates overlong attendee fields instead of overflowing lines", () => {
     const text = buildBookingTelegramMessage(
       "created",

@@ -8,12 +8,13 @@ const log = logger.getSubLogger({ prefix: ["tg-booking-notify"] });
 const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 const SEND_TIMEOUT_MS = 5000;
 
-export type BookingNotifyEvent = "created" | "rescheduled" | "requested";
+export type BookingNotifyEvent = "created" | "rescheduled" | "requested" | "confirmed";
 
 const EVENT_HEADER: Record<BookingNotifyEvent, string> = {
   created: "📅 New booking",
   rescheduled: "🔁 Rescheduled",
   requested: "⚠️ Booking request",
+  confirmed: "✅ Confirmed",
 };
 
 const dateTimeFormat = (timeZone: string) =>

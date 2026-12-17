@@ -419,7 +419,9 @@ export async function handleConfirmation(args: {
     // and the sends' own .catch keeps them from swallowing it. The awaited
     // scheduling work above still runs first — a rejection there (caught
     // below) skips the ping, as it skips everything after it.
-    void notifyOwnerOfBooking("created", payload);
+    // `paid` marks the payment-success caller (a new booking for the owner);
+    // without it this is the owner confirming a request themselves.
+    void notifyOwnerOfBooking(paid ? "created" : "confirmed", payload);
 
     const promises = subscribersBookingCreated.map((sub) =>
       sendPayload(
