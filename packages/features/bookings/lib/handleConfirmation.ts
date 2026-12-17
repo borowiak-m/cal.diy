@@ -2,6 +2,7 @@ import { eventTypeAppMetadataOptionalSchema } from "@calcom/app-store/zod-utils"
 import { sendScheduledEmailsAndSMS } from "@calcom/emails/email-manager";
 import type { EventManagerUser } from "@calcom/features/bookings/lib/EventManager";
 import EventManager from "@calcom/features/bookings/lib/EventManager";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
 import { scheduleTrigger } from "@calcom/features/webhooks/lib/scheduleTrigger";
 import sendPayload from "@calcom/features/webhooks/lib/sendOrSchedulePayload";
@@ -413,6 +414,14 @@ export async function handleConfirmation(args: {
       metadata: meetingUrl ? { videoCallUrl: meetingUrl } : {},
       ...(platformClientParams ? platformClientParams : {}),
     };
+
+    // Ping before the webhook sends below: a slow subscriber cannot delay it
+    // and the sends' own .catch keeps them from swallowing it. The awaited
+    // scheduling work above still runs first — a rejection there (caught
+    // below) skips the ping, as it skips everything after it.
+    // `paid` marks the payment-success caller (a new booking for the owner);
+    // without it this is the owner confirming a request themselves.
+    void notifyOwnerOfBooking(paid ? "created" : "confirmed", payload);
 
     const promises = subscribersBookingCreated.map((sub) =>
       sendPayload(

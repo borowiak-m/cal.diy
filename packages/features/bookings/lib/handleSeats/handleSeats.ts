@@ -1,10 +1,11 @@
 import dayjs from "@calcom/dayjs";
 import { handleWebhookTrigger } from "@calcom/features/bookings/lib/handleWebhookTrigger";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import type { EventPayloadType } from "@calcom/features/webhooks/lib/sendPayload";
 import { ErrorCode } from "@calcom/lib/errorCodes";
 import { HttpError } from "@calcom/lib/http-error";
 import prisma from "@calcom/prisma";
-import { BookingStatus } from "@calcom/prisma/enums";
+import { BookingStatus, WebhookTriggerEvents } from "@calcom/prisma/enums";
 import { createLoggerWithEventDetails } from "../handleNewBooking/logger";
 import createNewSeat from "./create/createNewSeat";
 import rescheduleSeatedBooking from "./reschedule/rescheduleSeatedBooking";
@@ -128,6 +129,15 @@ const handleSeats = async (
     };
 
     await handleWebhookTrigger({ subscriberOptions, eventTrigger, webhookData, isDryRun, traceContext });
+
+    // Seat join on an existing booking returns here, before the main handler's
+    // ping sites — ping alongside the webhook it already fires.
+    if (!isDryRun) {
+      void notifyOwnerOfBooking(
+        eventTrigger === WebhookTriggerEvents.BOOKING_RESCHEDULED ? "rescheduled" : "created",
+        webhookData
+      );
+    }
   }
 
   return resultBooking;

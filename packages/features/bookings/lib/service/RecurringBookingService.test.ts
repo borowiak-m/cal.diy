@@ -19,13 +19,22 @@ import { getMockRequestDataForBooking } from "@calcom/testing/lib/bookingScenari
 import { setupAndTeardown } from "@calcom/testing/lib/bookingScenario/setupAndTeardown";
 
 import { v4 as uuidv4 } from "uuid";
-import { describe, expect } from "vitest";
+import { describe, expect, vi } from "vitest";
 
 import { getRecurringBookingService } from "@calcom/features/bookings/di/RecurringBookingService.container";
 import { WEBAPP_URL } from "@calcom/lib/constants";
 import logger from "@calcom/lib/logger";
 import { BookingStatus } from "@calcom/prisma/enums";
 import { test } from "@calcom/testing/lib/fixtures/fixtures";
+
+// Call-site pin for the owner Telegram ping (issue #15): a recurring series
+// must ping the owner once (first occurrence only), like the emails do.
+const mockTgNotify = vi.hoisted(() => ({
+  notifyOwnerOfBooking: vi.fn(),
+  buildBookingTelegramMessage: vi.fn(() => "message"),
+}));
+
+vi.mock("@calcom/features/notifications/telegram-booking-notify", () => mockTgNotify);
 
 const DAY_IN_MS = 1000 * 60 * 60 * 24;
 
@@ -153,6 +162,8 @@ describe("handleNewRecurringBooking", () => {
 
           const recurringBookingService = getRecurringBookingService();
           // Call handleNewRecurringBooking directly instead of through API
+          mockTgNotify.notifyOwnerOfBooking.mockClear();
+
           const createdBookings = await recurringBookingService.createBooking({
             bookingData: bookingDataArray,
             bookingMeta: {
@@ -162,6 +173,13 @@ describe("handleNewRecurringBooking", () => {
           });
 
           expect(createdBookings.length).toBe(numOfSlotsToBeBooked);
+
+          // Call-site pin: one owner ping for the whole series (first occurrence only).
+          expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledTimes(1);
+          expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledWith(
+            "created",
+            expect.objectContaining({ status: "ACCEPTED" })
+          );
           for (const [index, createdBooking] of Object.entries(createdBookings)) {
             logger.debug("Assertion for Booking with index:", index, { createdBooking });
             expect(createdBooking.responses).toEqual(

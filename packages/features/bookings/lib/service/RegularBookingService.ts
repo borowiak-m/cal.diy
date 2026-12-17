@@ -39,6 +39,7 @@ import { getUsernameList } from "@calcom/features/eventtypes/lib/defaultEvents";
 import { getEventName, updateHostInEventName } from "@calcom/features/eventtypes/lib/eventNaming";
 import { getFullName } from "@calcom/features/form-builder/utils";
 import type { HashedLinkService } from "@calcom/features/hashedLink/lib/service/HashedLinkService";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import { ProfileRepository } from "@calcom/features/profile/repositories/ProfileRepository";
 import { handleAnalyticsEvents } from "@calcom/features/tasker/tasks/analytics/handleAnalyticsEvents";
 import type { UserRepository } from "@calcom/features/users/repositories/UserRepository";
@@ -2439,9 +2440,34 @@ async function handler(
       isDryRun,
       traceContext,
     });
+
+    // Ping after the payload exists and after the awaited webhook trigger:
+    // the trigger catches its own errors, so it can delay this ping (slow
+    // subscriber) but not swallow it. Recurring series ping only the first
+    // occurrence, like the emails do.
+    if (!isDryRun && isNormalBookingOrFirstRecurringSlot) {
+      void notifyOwnerOfBooking(
+        eventTrigger === WebhookTriggerEvents.BOOKING_RESCHEDULED ? "rescheduled" : "created",
+        webhookData
+      );
+    }
   }
 
   if (!booking) throw new HttpError({ statusCode: 400, message: "Booking failed" });
+
+  // Unpaid bookings that need confirmation sit PENDING until the owner acts —
+  // the paid path pings via handleBookingRequested (handlePaymentSuccess), so
+  // without this the bookings needing action were the ones never pinged.
+  // Placed after the booking-existence check; recurring series ping only the
+  // first occurrence (isNormalBookingOrFirstRecurringSlot), like emails do.
+  if (
+    !isConfirmedByDefault &&
+    !bookingRequiresPayment &&
+    !isDryRun &&
+    isNormalBookingOrFirstRecurringSlot
+  ) {
+    void notifyOwnerOfBooking("requested", webhookData);
+  }
 
   try {
     if (!isDryRun) {

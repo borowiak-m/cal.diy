@@ -1,5 +1,6 @@
 import { sendAttendeeRequestEmailAndSMS, sendOrganizerRequestEmail } from "@calcom/emails/email-manager";
 import { getWebhookPayloadForBooking } from "@calcom/features/bookings/lib/getWebhookPayloadForBooking";
+import { notifyOwnerOfBooking } from "@calcom/features/notifications/telegram-booking-notify";
 import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
 import sendPayload from "@calcom/features/webhooks/lib/sendOrSchedulePayload";
 import logger from "@calcom/lib/logger";
@@ -44,6 +45,14 @@ export async function handleBookingRequested(args: {
     booking?.eventType?.metadata as EventTypeMetadata
   );
 
+  const webhookPayload = getWebhookPayloadForBooking({
+    booking,
+    evt,
+  });
+
+  // Outside the try below so the owner still gets pinged when the webhook lookup fails.
+  void notifyOwnerOfBooking("requested", webhookPayload);
+
   try {
     const subscribersBookingRequested = await getWebhooks({
       userId: booking.userId,
@@ -51,11 +60,6 @@ export async function handleBookingRequested(args: {
       triggerEvent: WebhookTriggerEvents.BOOKING_REQUESTED,
       teamId: null,
       orgId: undefined,
-    });
-
-    const webhookPayload = getWebhookPayloadForBooking({
-      booking,
-      evt,
     });
 
     const promises = subscribersBookingRequested.map((sub) =>

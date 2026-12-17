@@ -63,9 +63,19 @@ import type { CalendarEvent } from "@calcom/types/Calendar";
 import type { Request, Response } from "express";
 import type { NextApiRequest, NextApiResponse } from "next";
 import type Stripe from "stripe";
-import { describe, expect } from "vitest";
+import { describe, expect, vi } from "vitest";
 import { handleConfirmation } from "../../handleConfirmation";
 import { getNewBookingHandler } from "./getNewBookingHandler";
+
+// Call-site pin for the owner Telegram ping (issue #15): the confirmation flow
+// must label the owner-initiated path "confirmed" — module-level mock, no
+// network, no env needed.
+const mockTgNotify = vi.hoisted(() => ({
+  notifyOwnerOfBooking: vi.fn(),
+  buildBookingTelegramMessage: vi.fn(() => "message"),
+}));
+
+vi.mock("@calcom/features/notifications/telegram-booking-notify", () => mockTgNotify);
 
 const log = logger.getSubLogger({ prefix: ["[fresh-booking.test]"] });
 
@@ -2588,6 +2598,13 @@ describe("handleNewBooking", () => {
             prisma: prismaMock as unknown as PrismaClient,
             traceContext,
           });
+
+          // Call-site pin: owner-initiated confirmation (no `paid`) pings
+          // "confirmed" instead of "created" (spec issue #15 Q3).
+          expect(mockTgNotify.notifyOwnerOfBooking).toHaveBeenCalledWith(
+            "confirmed",
+            expect.objectContaining({ uid: dbBooking.uid })
+          );
 
           await expectBookingToBeInDatabase({
             uid: createdBooking.uid!,
