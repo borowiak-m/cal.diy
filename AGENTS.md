@@ -242,3 +242,31 @@ For detailed information, see the `agents/` directory:
 - **[agents/rules/](agents/rules/)** - Modular engineering rules
 - **[agents/commands.md](agents/commands.md)** - Complete command reference
 - **[agents/knowledge-base.md](agents/knowledge-base.md)** - Domain knowledge and business rules
+
+<!-- gortex:communities:start -->
+## Community Skills
+
+| Area | Description | Explore |
+|------|-------------|---------|
+| Packages Lib 191 Dirs | 2473 symbols | `analyze(operation:"communities", id:"community-723")` |
+| Tabs Advanced 144 Dirs | 1981 symbols | `analyze(operation:"communities", id:"community-2087")` |
+| Packages Lib 137 Dirs | 1626 symbols | `analyze(operation:"communities", id:"community-900")` |
+| Components Dialog 70 Dirs | 1208 symbols | `analyze(operation:"communities", id:"community-1022")` |
+| Bookings Components 105 Dirs | 1041 symbols | `analyze(operation:"communities", id:"community-1638")` |
+| Lib Handlenewbooking 47 Dirs | 1022 symbols | `analyze(operation:"communities", id:"community-1245")` |
+| Bookings Components 42 Dirs | 834 symbols | `analyze(operation:"communities", id:"community-1183")` |
+| Packages Lib 68 Dirs | 812 symbols | `analyze(operation:"communities", id:"community-724")` |
+| Packages Lib 30 Dirs Safestringify | 697 symbols | `analyze(operation:"communities", id:"community-1668")` |
+| Web Playwright 24 Dirs | 696 symbols | `analyze(operation:"communities", id:"community-729")` |
+| Web App 89 Dirs | 587 symbols | `analyze(operation:"communities", id:"community-1110")` |
+| Emails Templates 21 Dirs | 579 symbols | `analyze(operation:"communities", id:"community-1048")` |
+| Packages Lib 30 Dirs Add | 409 symbols | `analyze(operation:"communities", id:"community-2144")` |
+| Users Validators 43 Dirs | 385 symbols | `analyze(operation:"communities", id:"community-721")` |
+| Types 49 Dirs | 375 symbols | `analyze(operation:"communities", id:"community-731")` |
+| Bookings Components 28 Dirs | 365 symbols | `analyze(operation:"communities", id:"community-866")` |
+| Sms Attendee 20 Dirs | 351 symbols | `analyze(operation:"communities", id:"community-1031")` |
+| Src Components 11 Dirs | 347 symbols | `analyze(operation:"communities", id:"community-1027")` |
+| Bookings Lib 25 Dirs | 341 symbols | `analyze(operation:"communities", id:"community-1704")` |
+| Lib Service 30 Dirs | 341 symbols | `analyze(operation:"communities", id:"community-737")` |
+
+<!-- gortex:communities:end -->
